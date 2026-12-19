@@ -1,0 +1,359 @@
+! ANALISIS PROFIL CTD PERAIRAN ALOR DAN ESTIMASI BARRIER LAYER (BLT)
+! (penerapan FUNCTION dan SUBROUTINE, presisi ganda)
+
+MODULE presisi
+    IMPLICIT NONE
+    INTEGER, PARAMETER :: dp = KIND(1.0D0)
+END MODULE presisi
+
+PROGRAM CTD_ALOR
+    USE presisi
+    IMPLICIT NONE
+
+    ! Deklarasi Variabel
+    INTEGER, PARAMETER :: maksLevel = 500
+    INTEGER, PARAMETER :: jenisPS = 1          ! 1 = linear, 2 = EOS-80
+    LOGICAL, PARAMETER :: jedaAntarMusim = .TRUE.
+    INTEGER :: jumlahLevel, k, iMusim, status
+    REAL(dp), DIMENSION(maksLevel) :: kedalaman, suhu, salinitas, sigmaT, N2
+    REAL(dp) :: ILD, MLDdensitas, BLT, kedalamanTermoklin, gradienMaks, N2maks, kedalamanN2maks
+    REAL(dp) :: densitas                       ! deklarasi FUNCTION eksternal
+    CHARACTER(LEN=50) :: namaFile, namaHasil, daftarFile(2)
+
+    ! Daftar berkas data: Musim Barat (DJF) dan Musim Timur (JJA)
+    daftarFile(1) = 'alor_DJF.dat'
+    daftarFile(2) = 'alor_JJA.dat'
+
+    DO iMusim = 1, 2
+        namaFile  = daftarFile(iMusim)
+        namaHasil = 'hasil_' // TRIM(namaFile)
+
+        ! (1) Baca data menggunakan SUBROUTINE bacaData()
+        CALL bacaData(namaFile, jumlahLevel, kedalaman, suhu, salinitas)
+
+        ! (2) Hitung sigma-t tiap level menggunakan FUNCTION densitas()
+        DO k = 1, jumlahLevel
+            sigmaT(k) = densitas(jenisPS, suhu(k), salinitas(k))
+        ENDDO
+
+        ! (3) Hitung N^2 tiap lapisan menggunakan SUBROUTINE hitungN2()
+        CALL hitungN2(jenisPS, jumlahLevel, kedalaman, suhu, salinitas, N2)
+
+        ! (4) Cari ILD, termoklin, gradien & N^2 maksimum (banyak keluaran)
+        CALL cariLapisan(jumlahLevel, kedalaman, suhu, N2, ILD, kedalamanTermoklin, gradienMaks, N2maks, kedalamanN2maks)
+
+        ! (5) Hitung MLD berbasis densitas dan BLT
+        CALL hitungMLDdensitas(jumlahLevel, kedalaman, sigmaT, 0.03_dp, MLDdensitas)
+        CALL hitungBLT(ILD, MLDdensitas, BLT)
+
+        ! (6) Tampilkan tabel profil
+        WRITE(*,*) REPEAT("=", 12), " ANALISIS PROFIL CTD - ", TRIM(namaFile), " ", REPEAT("=", 12)
+        WRITE(*,'(A,I3)') "  Jumlah level kedalaman : ", jumlahLevel
+        IF (jenisPS == 1) THEN
+            WRITE(*,'(A)') "  Persamaan keadaan      : linear"
+        ELSE
+            WRITE(*,'(A)') "  Persamaan keadaan      : EOS-80 (p = 0)"
+        ENDIF
+        WRITE(*,*) " "
+        WRITE(*,'(A)') "   Kedalaman    Suhu    Salinitas    Sigma-t"
+        WRITE(*,'(A)') "      (m)       (C)       (PSU)      (kg/m3)"
+        DO k = 1, jumlahLevel
+            WRITE(*,'(F9.1,F11.3,F11.3,F11.2)') kedalaman(k), suhu(k), salinitas(k), sigmaT(k)
+        ENDDO
+        WRITE(*,*) " "
+
+        ! (7) Tampilkan ringkasan
+        WRITE(*,'(A,F7.1,A)') "  Kedalaman lapisan isotermal (ILD)      = ", ILD, " m"
+        WRITE(*,'(A,F7.1,A)') "  Kedalaman lapisan tercampur (MLD-sigma)= ", MLDdensitas, " m"
+        WRITE(*,'(A,F7.1,A)') "  Ketebalan barrier layer (BLT)          = ", BLT, " m"
+        WRITE(*,'(A,F7.1,A)') "  Kedalaman termoklin                    = ", kedalamanTermoklin, " m"
+        WRITE(*,'(A,F7.3,A)') "  Gradien suhu maksimum                  = ", gradienMaks, " C/m"
+        WRITE(*,'(A,ES12.4,A,F6.1,A)') "  N^2 maksimum                           = ", N2maks, &
+            " s^-2 pada kedalaman ", kedalamanN2maks, " m"
+        WRITE(*,*) " "
+        CALL statusStabilitas(N2maks)
+        WRITE(*,*) " "
+
+        ! (8) Sensitivitas BLT terhadap ambang densitas dan resolusi vertikal
+        CALL tabelSensitivitas(jenisPS, jumlahLevel, kedalaman, suhu, salinitas)
+
+        ! (9) Simpan hasil ke file .dat
+        CALL simpanHasil(namaHasil, jenisPS, jumlahLevel, kedalaman, suhu, salinitas, sigmaT, N2)
+        WRITE(*,*) " "
+        WRITE(*,'(A,A)') "  Hasil disimpan pada berkas: ", TRIM(namaHasil)
+        WRITE(*,*) " "
+
+        ! Jeda agar tiap musim dapat dibaca sebelum lanjut (cukup tekan Enter)
+        IF (jedaAntarMusim .AND. iMusim < 2) THEN
+            WRITE(*,'(A)',ADVANCE='NO') "  Tekan Enter untuk melanjutkan ke musim berikutnya..."
+            READ(*,*,IOSTAT=status)
+            WRITE(*,*) " "
+        ENDIF
+    ENDDO
+
+END PROGRAM CTD_ALOR
+
+! ================== SUBROUTINE DAN FUNCTION ==================
+
+! FUNCTION: sigma-t air laut (kg/m3). jenisPS = 1 : persamaan keadaan linear,
+! jenisPS = 2 : EOS-80 pada tekanan atmosfer.
+FUNCTION densitas(jenisPS, suhu, salinitas)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jenisPS
+    REAL(dp) :: densitas, suhu, salinitas, rho, rhoAir, A, B, C
+
+    IF (jenisPS == 1) THEN
+        rho = 1025.0_dp + 0.78_dp*(salinitas - 35.0_dp) - 0.20_dp*(suhu - 20.0_dp)
+    ELSE
+        rhoAir = 999.842594_dp + 6.793952D-2*suhu - 9.095290D-3*suhu**2 &
+               + 1.001685D-4*suhu**3 - 1.120083D-6*suhu**4 + 6.536332D-9*suhu**5
+        A = 8.24493D-1 - 4.0899D-3*suhu + 7.6438D-5*suhu**2 - 8.2467D-7*suhu**3 + 5.3875D-9*suhu**4
+        B = -5.72466D-3 + 1.0227D-4*suhu - 1.6546D-6*suhu**2
+        C = 4.8314D-4
+        rho = rhoAir + A*salinitas + B*salinitas**1.5_dp + C*salinitas**2
+    ENDIF
+    densitas = rho - 1000.0_dp
+END FUNCTION densitas
+
+! FUNCTION: indeks level yang kedalamannya terdekat dengan 10 m (level acuan)
+FUNCTION levelAcuan(jumlahLevel, kedalaman)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: levelAcuan, jumlahLevel, k
+    REAL(dp) :: kedalaman(jumlahLevel)
+
+    levelAcuan = 1
+    DO k = 1, jumlahLevel
+        IF (ABS(kedalaman(k)-10.0_dp) .LT. ABS(kedalaman(levelAcuan)-10.0_dp)) levelAcuan = k
+    ENDDO
+END FUNCTION levelAcuan
+
+! SUBROUTINE: membaca file data (jumlahLevel, kedalaman, suhu, salinitas)
+SUBROUTINE bacaData(namaFile, jumlahLevel, kedalaman, suhu, salinitas)
+    USE presisi
+    IMPLICIT NONE
+    CHARACTER(LEN=*) :: namaFile
+    INTEGER :: jumlahLevel, k
+    REAL(dp) :: kedalaman(*), suhu(*), salinitas(*)
+
+    OPEN(UNIT=10, FILE=namaFile, STATUS='OLD')
+    READ(10,*) jumlahLevel
+    DO k = 1, jumlahLevel
+        READ(10,*) kedalaman(k), suhu(k), salinitas(k)
+    ENDDO
+    CLOSE(10)
+    RETURN
+END SUBROUTINE bacaData
+
+! SUBROUTINE: menghitung N^2 (Brunt-Vaisala) tiap lapisan.
+SUBROUTINE hitungN2(jenisPS, jumlahLevel, kedalaman, suhu, salinitas, N2)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jenisPS, jumlahLevel, k
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel), salinitas(jumlahLevel)
+    REAL(dp) :: N2(jumlahLevel)
+    REAL(dp) :: densitas                       ! deklarasi FUNCTION eksternal
+    REAL(dp) :: gravitasi, rhoAtas, rhoBawah, rhoRata, selisihRho, selisihKedalaman
+
+    gravitasi = 9.81_dp
+    DO k = 1, jumlahLevel-1
+        rhoAtas          = 1000.0_dp + densitas(jenisPS, suhu(k),   salinitas(k))
+        rhoBawah         = 1000.0_dp + densitas(jenisPS, suhu(k+1), salinitas(k+1))
+        rhoRata          = 0.5_dp*(rhoAtas + rhoBawah)
+        selisihRho       = rhoBawah - rhoAtas
+        selisihKedalaman = kedalaman(k+1) - kedalaman(k)
+        N2(k) = (gravitasi/rhoRata) * (selisihRho/selisihKedalaman)
+    ENDDO
+    N2(jumlahLevel) = N2(jumlahLevel-1)
+    RETURN
+END SUBROUTINE hitungN2
+
+! SUBROUTINE: ILD (kriteria suhu), yaitu kedalaman pertama saat suhu turun
+! 0.2 C dari suhu acuan pada level terdekat ke 10 m.
+SUBROUTINE hitungILD(jumlahLevel, kedalaman, suhu, ILD)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jumlahLevel, k, levelRef, levelAcuan
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel), ILD
+    REAL(dp) :: suhuRef, ambang
+
+    levelRef = levelAcuan(jumlahLevel, kedalaman)
+    suhuRef  = suhu(levelRef)
+    ambang   = suhuRef - 0.2_dp
+    ILD      = kedalaman(jumlahLevel)
+    DO k = levelRef, jumlahLevel
+        IF (suhu(k) .LT. ambang) THEN
+            ILD = kedalaman(k)
+            EXIT
+        ENDIF
+    ENDDO
+    RETURN
+END SUBROUTINE hitungILD
+
+! SUBROUTINE: mengembalikan BANYAK nilai sekaligus:
+! ILD, kedalaman termoklin, gradien suhu maksimum,
+! N^2 maksimum & kedalamannya.
+SUBROUTINE cariLapisan(jumlahLevel, kedalaman, suhu, N2, ILD, kedalamanTermoklin, gradienMaks, N2maks, kedalamanN2maks)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jumlahLevel, k
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel)
+    REAL(dp) :: N2(jumlahLevel)
+    REAL(dp) :: ILD, kedalamanTermoklin, gradienMaks, N2maks, kedalamanN2maks
+    REAL(dp) :: gradien
+
+    ! ILD (kriteria suhu terhadap acuan 10 m)
+    CALL hitungILD(jumlahLevel, kedalaman, suhu, ILD)
+
+    ! Termoklin: gradien suhu paling curam (paling negatif)
+    gradienMaks        = 0.0_dp
+    kedalamanTermoklin = kedalaman(1)
+    DO k = 1, jumlahLevel-1
+        gradien = (suhu(k+1)-suhu(k)) / (kedalaman(k+1)-kedalaman(k))
+        IF (gradien .LT. gradienMaks) THEN
+            gradienMaks        = gradien
+            kedalamanTermoklin = 0.5_dp*(kedalaman(k)+kedalaman(k+1))
+        ENDIF
+    ENDDO
+
+    ! N^2 maksimum
+    N2maks          = N2(1)
+    kedalamanN2maks = 0.5_dp*(kedalaman(1)+kedalaman(2))
+    DO k = 1, jumlahLevel-1
+        IF (N2(k) .GT. N2maks) THEN
+            N2maks          = N2(k)
+            kedalamanN2maks = 0.5_dp*(kedalaman(k)+kedalaman(k+1))
+        ENDIF
+    ENDDO
+    RETURN
+END SUBROUTINE cariLapisan
+
+! SUBROUTINE: MLD berbasis densitas, yaitu kedalaman pertama saat sigma-t
+! melebihi sigma-t acuan (10 m) sebesar lebih dari ambangDensitas.
+SUBROUTINE hitungMLDdensitas(jumlahLevel, kedalaman, sigmaT, ambangDensitas, MLDdensitas)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jumlahLevel, k, levelRef, levelAcuan
+    REAL(dp) :: kedalaman(jumlahLevel), sigmaT(jumlahLevel), ambangDensitas, MLDdensitas
+
+    levelRef   = levelAcuan(jumlahLevel, kedalaman)
+    MLDdensitas = kedalaman(jumlahLevel)
+    DO k = levelRef, jumlahLevel
+        IF (sigmaT(k) - sigmaT(levelRef) .GT. ambangDensitas) THEN
+            MLDdensitas = kedalaman(k)
+            EXIT
+        ENDIF
+    ENDDO
+    RETURN
+END SUBROUTINE hitungMLDdensitas
+
+! SUBROUTINE: ketebalan barrier layer, BLT = ILD - MLD (tidak negatif)
+SUBROUTINE hitungBLT(ILD, MLDdensitas, BLT)
+    USE presisi
+    IMPLICIT NONE
+    REAL(dp) :: ILD, MLDdensitas, BLT
+
+    BLT = MAX(0.0_dp, ILD - MLDdensitas)
+    RETURN
+END SUBROUTINE hitungBLT
+
+! SUBROUTINE: interpolasi linear profil suhu dan salinitas ke interval dz
+SUBROUTINE interpolasi(jumlahLevel, kedalaman, suhu, salinitas, dz, jumlahHalus, kedalamanH, suhuH, salinitasH)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER :: jumlahLevel, jumlahHalus, k, j
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel), salinitas(jumlahLevel), dz
+    REAL(dp) :: kedalamanH(*), suhuH(*), salinitasH(*), bobot
+
+    jumlahHalus = NINT((kedalaman(jumlahLevel) - kedalaman(1))/dz) + 1
+    j = 1
+    DO k = 1, jumlahHalus
+        kedalamanH(k) = kedalaman(1) + (k-1)*dz
+        DO WHILE (j < jumlahLevel-1 .AND. kedalamanH(k) > kedalaman(j+1))
+            j = j + 1
+        ENDDO
+        bobot = (kedalamanH(k) - kedalaman(j)) / (kedalaman(j+1) - kedalaman(j))
+        suhuH(k)      = suhu(j)      + bobot*(suhu(j+1)      - suhu(j))
+        salinitasH(k) = salinitas(j) + bobot*(salinitas(j+1) - salinitas(j))
+    ENDDO
+    RETURN
+END SUBROUTINE interpolasi
+
+! SUBROUTINE: tabel sensitivitas BLT terhadap ambang densitas (0.03; 0.05; 0.125)
+! pada resolusi data asli dan hasil interpolasi 1 m.
+SUBROUTINE tabelSensitivitas(jenisPS, jumlahLevel, kedalaman, suhu, salinitas)
+    USE presisi
+    IMPLICIT NONE
+    INTEGER, PARAMETER :: maksHalus = 2000
+    INTEGER :: jenisPS, jumlahLevel, jumlahHalus, k, i, iRes
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel), salinitas(jumlahLevel)
+    REAL(dp) :: kedalamanH(maksHalus), suhuH(maksHalus), salinitasH(maksHalus), sigmaH(maksHalus)
+    REAL(dp) :: ambang(3), ILD, MLDdensitas, BLT, densitas
+    CHARACTER(LEN=12) :: namaRes(2)
+
+    ambang  = (/ 0.03_dp, 0.05_dp, 0.125_dp /)
+    namaRes = (/ 'data asli   ', 'interp. 1 m ' /)
+
+    WRITE(*,'(A)') "  Sensitivitas BLT terhadap ambang densitas dan resolusi vertikal"
+    WRITE(*,'(A)') "  Resolusi       Ambang(kg/m3)   ILD(m)   MLD-sigma(m)   BLT(m)"
+    DO iRes = 1, 2
+        IF (iRes == 1) THEN
+            jumlahHalus = jumlahLevel
+            kedalamanH(1:jumlahLevel) = kedalaman(1:jumlahLevel)
+            suhuH(1:jumlahLevel)      = suhu(1:jumlahLevel)
+            salinitasH(1:jumlahLevel) = salinitas(1:jumlahLevel)
+        ELSE
+            CALL interpolasi(jumlahLevel, kedalaman, suhu, salinitas, 1.0_dp, jumlahHalus, kedalamanH, suhuH, salinitasH)
+        ENDIF
+        DO k = 1, jumlahHalus
+            sigmaH(k) = densitas(jenisPS, suhuH(k), salinitasH(k))
+        ENDDO
+        CALL hitungILD(jumlahHalus, kedalamanH, suhuH, ILD)
+        DO i = 1, 3
+            CALL hitungMLDdensitas(jumlahHalus, kedalamanH, sigmaH, ambang(i), MLDdensitas)
+            CALL hitungBLT(ILD, MLDdensitas, BLT)
+            WRITE(*,'(2X,A12,F10.3,F14.1,F12.1,F10.1)') namaRes(iRes), ambang(i), ILD, MLDdensitas, BLT
+        ENDDO
+    ENDDO
+    RETURN
+END SUBROUTINE tabelSensitivitas
+
+! SUBROUTINE: status stabilitas dari N^2 maksimum
+SUBROUTINE statusStabilitas(N2maks)
+    USE presisi
+    IMPLICIT NONE
+    REAL(dp) :: N2maks
+
+    IF (N2maks .GT. 1.0D-5) THEN
+        WRITE(*,'(A)') "  Stabilitas kolom air: STABIL (berstratifikasi)"
+    ELSEIF (N2maks .GE. 0.0_dp) THEN
+        WRITE(*,'(A)') "  Stabilitas kolom air: NETRAL / lemah"
+    ELSE
+        WRITE(*,'(A)') "  Stabilitas kolom air: TIDAK STABIL"
+    ENDIF
+    RETURN
+END SUBROUTINE statusStabilitas
+
+! SUBROUTINE: menyimpan hasil ke file .dat
+SUBROUTINE simpanHasil(namaFile, jenisPS, jumlahLevel, kedalaman, suhu, salinitas, sigmaT, N2)
+    USE presisi
+    IMPLICIT NONE
+    CHARACTER(LEN=*) :: namaFile
+    INTEGER :: jenisPS, jumlahLevel, k
+    REAL(dp) :: kedalaman(jumlahLevel), suhu(jumlahLevel), salinitas(jumlahLevel)
+    REAL(dp) :: sigmaT(jumlahLevel), N2(jumlahLevel)
+
+    OPEN(UNIT=20, FILE=namaFile, STATUS='UNKNOWN')
+    IF (jenisPS == 1) THEN
+        WRITE(20,'(A)') "# persamaan keadaan: linear"
+    ELSE
+        WRITE(20,'(A)') "# persamaan keadaan: EOS-80 (p = 0)"
+    ENDIF
+    WRITE(20,'(A)') "# kedalaman(m)  suhu(C)  salinitas(PSU)  sigma-t(kg/m3)  N2(s^-2)"
+    DO k = 1, jumlahLevel
+        WRITE(20,'(F8.1,F9.3,F9.3,F10.2,ES14.4)') kedalaman(k), suhu(k), salinitas(k), sigmaT(k), N2(k)
+    ENDDO
+    CLOSE(20)
+    RETURN
+END SUBROUTINE simpanHasil
